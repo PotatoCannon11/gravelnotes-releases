@@ -1,0 +1,143 @@
+# Builds Gravel Notes from the private source repo (PotatoCannon11/gravelnotes) and
+# publishes the binaries here as a GitHub Release tagged build-N. The game's updater
+# (src/update.rs) downloads the newest release of THIS repo. Started by the source
+# repo's workflows through a repository_dispatch, or by hand ("Run workflow").
+#
+# Secrets: SOURCE_TOKEN = fine-grained token with Contents: read on gravelnotes.
+# Lives in the source repo as tools/releases-repo/build.yml; copy changes here.
+name: build
+
+on:
+  repository_dispatch:
+    types: [build]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: commit of gravelnotes to build
+        required: true
+      build:
+        description: build number (must be higher than the latest release to reach players)
+        required: true
+      release:
+        description: publish as a release (off = test build, artifacts only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.event.client_payload.sha || inputs.sha }}
+  cancel-in-progress: false
+
+env:
+  SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+  GN_BUILD: ${{ github.event.client_payload.build || inputs.build }}
+  CARGO_TERM_COLOR: always
+  # this repo's logs are public: keep compiler warnings (which quote source) out of them
+  RUSTFLAGS: -Awarnings
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: gravelnotes-linux-x86_64
+          - os: windows-latest
+            asset: gravelnotes-windows-x86_64.exe
+          - os: macos-latest
+            asset: gravelnotes-macos-universal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PotatoCannon11/gravelnotes
+          ref: ${{ env.SHA }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libudev-dev libasound2-dev
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          cp target/release/gravelnotes ${{ matrix.asset }}
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          cp target/release/gravelnotes.exe ${{ matrix.asset }}
+      - name: Build (macOS universal)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output ${{ matrix.asset }} \
+            target/aarch64-apple-darwin/release/gravelnotes \
+            target/x86_64-apple-darwin/release/gravelnotes
+          codesign --force --sign - ${{ matrix.asset }}
+      - name: Mac app (signed + notarized when the Apple secrets are set, ad hoc otherwise)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP="Gravel Notes.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp ${{ matrix.asset }} "$APP/Contents/MacOS/gravelnotes"
+          cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          sed "s/__BUILD__/${GN_BUILD}/g" macos/Info.plist > "$APP/Contents/Info.plist"
+          plutil -lint "$APP/Contents/Info.plist"
+          adhoc() { codesign --force --deep --sign - "$APP" && codesign --verify --deep --strict "$APP"; }
+          if [ -n "${MACOS_CERT_P12}" ]; then
+            # Developer ID: import the certificate into a throwaway keychain.
+            # Any failure falls back to ad hoc so a bad secret never blocks a release.
+            bash macos/sign.sh "$APP" \
+              || { echo "::warning::Mac signing/notarization failed; publishing an ad hoc signed app"; adhoc; }
+            security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/cert.p12" notarize.zip
+          else
+            adhoc
+          fi
+          ditto -c -k --keepParent "$APP" gravelnotes-macos-app.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: gravelnotes-macos-app.zip
+          path: gravelnotes-macos-app.zip
+
+  publish:
+    needs: build
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.release) || (github.event_name == 'repository_dispatch' && github.event.client_payload.release) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSG: ${{ github.event.client_payload.msg }}
+        run: |
+          ls -l dist
+          gh release create "build-${GN_BUILD}" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "Build ${GN_BUILD}" \
+            --notes "${MSG:-Manual build}" \
+            --latest
