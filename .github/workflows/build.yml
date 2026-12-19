@@ -123,6 +123,10 @@ jobs:
 
   publish:
     needs: build
+    # one publish at a time, so two builds finishing together can't race for "latest"
+    concurrency:
+      group: publish
+      cancel-in-progress: false
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.release) || (github.event_name == 'repository_dispatch' && github.event.client_payload.release) }}
     runs-on: ubuntu-latest
     steps:
@@ -140,4 +144,10 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "Build ${GN_BUILD}" \
             --notes "${MSG:-Manual build}" \
-            --latest
+            --latest=false
+          # The updater follows /releases/latest. Builds can finish out of order, so always
+          # point "latest" at the highest build number, not at whichever finished last.
+          top=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq '[.[] | select(.draft|not) | .tag_name | select(startswith("build-")) | ltrimstr("build-") | tonumber] | max')
+          echo "highest build: $top"
+          gh release edit "build-${top}" --repo "${{ github.repository }}" --latest
