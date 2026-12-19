@@ -3,9 +3,15 @@
 # (src/update.rs) downloads the newest release of THIS repo. Started by the source
 # repo's workflows through a repository_dispatch, or by hand ("Run workflow").
 #
-# Secrets: SOURCE_TOKEN = fine-grained token with Contents: read on gravelnotes.
+# Each run is named after what it builds ("PR #57 test build · abc1234", "Build 57 · abc1234")
+# and reports back to the source commit as a commit status ("Test build" / "Release build"),
+# so the source PR shows it pending, passed or failed with a Details link to this run.
+#
+# Secrets: SOURCE_TOKEN = fine-grained token on gravelnotes with Contents: read and
+# Commit statuses: read/write (without the latter, builds still work but nothing is reported).
 # Lives in the source repo as tools/releases-repo/build.yml; copy changes here.
 name: build
+run-name: ${{ github.event.client_payload.label || format('Manual build {0} · {1}', inputs.build, inputs.sha) }}
 
 on:
   repository_dispatch:
@@ -33,11 +39,27 @@ concurrency:
 env:
   SHA: ${{ github.event.client_payload.sha || inputs.sha }}
   GN_BUILD: ${{ github.event.client_payload.build || inputs.build }}
+  # status shown on the source commit / PR
+  STATUS_CONTEXT: ${{ ((github.event_name == 'workflow_dispatch' && inputs.release) || (github.event_name == 'repository_dispatch' && github.event.client_payload.release)) && 'Release build' || 'Test build' }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   CARGO_TERM_COLOR: always
   # this repo's logs are public: keep compiler warnings (which quote source) out of them
   RUSTFLAGS: -Awarnings
 
 jobs:
+  report-start:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark the source commit as building
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          GH_TOKEN=$(printf %s "$GH_TOKEN" | tr -d "[:space:]"); export GH_TOKEN
+          gh api "repos/PotatoCannon11/gravelnotes/statuses/$SHA" --silent \
+            -f state=pending -f context="$STATUS_CONTEXT" -f target_url="$RUN_URL" \
+            -f description="Building Windows, Linux and macOS in gravelnotes-releases" \
+            || echo "::warning::Could not post a status to gravelnotes: give SOURCE_TOKEN Commit statuses: read/write"
+
   build:
     strategy:
       fail-fast: true
@@ -151,3 +173,30 @@ jobs:
             --jq '[.[] | select(.draft|not) | .tag_name | select(startswith("build-")) | ltrimstr("build-") | tonumber] | max')
           echo "highest build: $top"
           gh release edit "build-${top}" --repo "${{ github.repository }}" --latest
+
+  report:
+    needs: [build, publish]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report the result to the source commit
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          BUILD: ${{ needs.build.result }}
+          PUBLISH: ${{ needs.publish.result }}
+        run: |
+          GH_TOKEN=$(printf %s "$GH_TOKEN" | tr -d "[:space:]"); export GH_TOKEN
+          if [ "$BUILD" = success ] && [ "$PUBLISH" != failure ] && [ "$PUBLISH" != cancelled ]; then
+            state=success
+            if [ "$PUBLISH" = success ]; then desc="Released as build-$GN_BUILD"; else desc="Built: download from the run's Artifacts"; fi
+          elif [ "$BUILD" = cancelled ] || [ "$PUBLISH" = cancelled ]; then
+            state=error; desc="Cancelled"
+          elif [ "$BUILD" = success ]; then
+            state=failure; desc="Built, but publishing the release failed"
+          else
+            state=failure; desc="Build failed: open Details for the log"
+          fi
+          echo "build=$BUILD publish=$PUBLISH -> $state"
+          gh api "repos/PotatoCannon11/gravelnotes/statuses/$SHA" --silent \
+            -f state="$state" -f context="$STATUS_CONTEXT" -f target_url="$RUN_URL" -f description="$desc" \
+            || echo "::warning::Could not post a status to gravelnotes: give SOURCE_TOKEN Commit statuses: read/write"
