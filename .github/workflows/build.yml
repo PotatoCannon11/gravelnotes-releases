@@ -96,6 +96,15 @@ jobs:
         run: |
           cargo build --release --locked
           cp target/release/gravelnotes.exe ${{ matrix.asset }}
+      - name: Windows needs nothing installed, and updates work
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          # (older commits don't have the test)
+          [ -f tools/windows/update_test.py ] || exit 0
+          python tools/windows/check_exe.py ${{ matrix.asset }}
+          python tools/windows/update_test.py ${{ matrix.asset }}
       - name: Build (macOS universal)
         if: runner.os == 'macOS'
         run: |
